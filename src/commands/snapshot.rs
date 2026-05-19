@@ -82,7 +82,7 @@ fn open_output(path: Option<&Path>) -> CliResult<Box<dyn Write>> {
             let f = File::create(p)?;
             Ok(Box::new(BufWriter::new(f)))
         }
-        None => Ok(Box::new(BufWriter::new(std::io::stdout().lock()))),
+        None => Ok(Box::new(std::io::stdout().lock())),
     }
 }
 
