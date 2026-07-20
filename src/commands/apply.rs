@@ -796,6 +796,7 @@ fn find_match(
     canonical: &str,
     body: &Map<String, Value>,
     key: &MatchKey,
+    created_ids: &HashMap<String, String>,
 ) -> CliResult<Option<String>> {
     let multi = is_multi_variant(schema, canonical);
     let at_type = body.get("@type").and_then(Value::as_str);
@@ -816,19 +817,23 @@ fn find_match(
 
     match key {
         MatchKey::Props(props) => {
+            let fields = fields_for(schema, canonical, at_type);
+            let mut wanted: Vec<(&String, Value)> = Vec::with_capacity(props.len());
             for p in props {
-                if !body.contains_key(p) {
+                let Some(raw) = body.get(p) else {
                     return Err(CliError::msg(format!(
                         "{}: match property `{}` is missing from the object body",
                         resolve::display_name(canonical),
                         p,
                     )));
-                }
+                };
+                let resolved = resolve_match_ref(canonical, fields, p, raw, created_ids)?;
+                wanted.push((p, resolved));
             }
             let mut matched: Option<String> = None;
             let mut count = 0usize;
             for cand in candidates {
-                if props.iter().all(|p| cand.get(p) == body.get(p)) {
+                if wanted.iter().all(|(p, r)| cand.get(*p) == Some(r)) {
                     count += 1;
                     if matched.is_none() {
                         matched = cand.get("id").and_then(Value::as_str).map(String::from);
@@ -875,6 +880,32 @@ fn find_match(
     }
 }
 
+fn resolve_match_ref(
+    canonical: &str,
+    fields: Option<&Fields>,
+    prop: &str,
+    value: &Value,
+    created_ids: &HashMap<String, String>,
+) -> CliResult<Value> {
+    let Some(id) = fields
+        .and_then(|f| f.properties.get(prop))
+        .is_some_and(|f| matches!(f.typ, FieldType::ObjectId { .. }))
+        .then(|| value.as_str()?.strip_prefix('#').filter(|s| !s.is_empty()))
+        .flatten()
+    else {
+        return Ok(value.clone());
+    };
+    match created_ids.get(id) {
+        Some(server_id) => Ok(Value::String(server_id.clone())),
+        None => Err(CliError::msg(format!(
+            "{}: match property `{}` references unresolved id `#{}` (no matching create or upsert operations in this plan)",
+            resolve::display_name(canonical),
+            prop,
+            id,
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_upsert(
     ctx: &Context,
@@ -903,7 +934,14 @@ fn execute_upsert(
                 client_id,
             ))
         })?;
-        match find_match(matcher, &ctx.schema, canonical, body, &key)? {
+        match find_match(
+            matcher,
+            &ctx.schema,
+            canonical,
+            body,
+            &key,
+            &state.created_ids,
+        )? {
             Some(server_id) => {
                 state
                     .created_ids
@@ -983,7 +1021,7 @@ fn execute_update(
             Some(server_id) => server_id.clone(),
             None => {
                 return Err(CliError::msg(format!(
-                    "{}: update references unknown created id `#{}` (no matching create operation in this plan)",
+                    "{}: update references unresolved id `#{}` (no matching create or upsert operations in this plan)",
                     resolve::display_name(canonical),
                     r,
                 )));
@@ -1466,10 +1504,14 @@ mod tests {
         s
     }
 
-    fn matcher_with(objs: Vec<Value>) -> Matcher {
+    fn domain_matcher_with(objs: Vec<Value>) -> Matcher {
+        matcher_with("x:Domain", objs)
+    }
+
+    fn matcher_with(canonical: &str, objs: Vec<Value>) -> Matcher {
         let mut m = Matcher::new();
         m.objects.insert(
-            "x:Domain".into(),
+            canonical.into(),
             objs.into_iter()
                 .filter_map(|v| v.as_object().cloned())
                 .collect(),
@@ -1519,40 +1561,40 @@ mod tests {
     #[test]
     fn find_match_by_label_matches_unique() {
         let s = domain_schema();
-        let m = matcher_with(vec![
+        let m = domain_matcher_with(vec![
             json!({ "id": "srv1", "name": "a.com" }),
             json!({ "id": "srv2", "name": "b.com" }),
         ]);
         let body = json!({ "name": "b.com" }).as_object().unwrap().clone();
         let key = resolve_match_key(&s, "x:Domain", None);
-        let got = find_match(&m, &s, "x:Domain", &body, &key).unwrap();
+        let got = find_match(&m, &s, "x:Domain", &body, &key, &HashMap::new()).unwrap();
         assert_eq!(got.as_deref(), Some("srv2"));
 
         let body = json!({ "name": "nope.com" }).as_object().unwrap().clone();
-        let got = find_match(&m, &s, "x:Domain", &body, &key).unwrap();
+        let got = find_match(&m, &s, "x:Domain", &body, &key, &HashMap::new()).unwrap();
         assert_eq!(got, None);
     }
 
     #[test]
     fn find_match_ambiguous_is_error() {
         let s = domain_schema();
-        let m = matcher_with(vec![
+        let m = domain_matcher_with(vec![
             json!({ "id": "srv1", "name": "dup.com" }),
             json!({ "id": "srv2", "name": "dup.com" }),
         ]);
         let body = json!({ "name": "dup.com" }).as_object().unwrap().clone();
         let key = resolve_match_key(&s, "x:Domain", None);
-        let err = find_match(&m, &s, "x:Domain", &body, &key).unwrap_err();
+        let err = find_match(&m, &s, "x:Domain", &body, &key, &HashMap::new()).unwrap_err();
         assert!(format!("{err}").contains("ambiguous"));
     }
 
     #[test]
     fn find_match_missing_key_property_is_error() {
         let s = domain_schema();
-        let m = matcher_with(vec![json!({ "id": "srv1", "name": "a.com" })]);
+        let m = domain_matcher_with(vec![json!({ "id": "srv1", "name": "a.com" })]);
         let body = json!({ "description": "x" }).as_object().unwrap().clone();
         let key = resolve_match_key(&s, "x:Domain", None);
-        let err = find_match(&m, &s, "x:Domain", &body, &key).unwrap_err();
+        let err = find_match(&m, &s, "x:Domain", &body, &key, &HashMap::new()).unwrap_err();
         assert!(format!("{err}").contains("match property `name`"));
     }
 
@@ -1560,7 +1602,7 @@ mod tests {
     fn find_match_value_fallback_matches_on_scalars() {
         let mut s = domain_schema();
         s.lists.get_mut("x:Domain").unwrap().label_property = None;
-        let m = matcher_with(vec![
+        let m = domain_matcher_with(vec![
             json!({ "id": "srv1", "name": "a.com", "description": "one" }),
             json!({ "id": "srv2", "name": "b.com", "description": "two" }),
         ]);
@@ -1570,14 +1612,14 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        let got = find_match(&m, &s, "x:Domain", &body, &key).unwrap();
+        let got = find_match(&m, &s, "x:Domain", &body, &key, &HashMap::new()).unwrap();
         assert_eq!(got.as_deref(), Some("srv2"));
 
         let changed = json!({ "name": "b.com", "description": "CHANGED" })
             .as_object()
             .unwrap()
             .clone();
-        let got = find_match(&m, &s, "x:Domain", &changed, &key).unwrap();
+        let got = find_match(&m, &s, "x:Domain", &changed, &key, &HashMap::new()).unwrap();
         assert_eq!(got, None, "a changed scalar must not match (creates new)");
     }
 
@@ -1606,5 +1648,91 @@ mod tests {
             Err(e) => e,
         };
         assert!(format!("{err}").contains("cannot upsert singleton"));
+    }
+
+    fn domain_field() -> Field {
+        Field {
+            description: String::new(),
+            typ: FieldType::ObjectId {
+                object_name: "x:Domain".into(),
+                nullable: false,
+            },
+            update: crate::schema::FieldUpdate::Mutable,
+            enterprise: false,
+        }
+    }
+
+    fn account_schema() -> Schema {
+        use crate::schema::Fields;
+        let mut s = Schema::default();
+        s.objects.insert("x:Account".into(), obj_type());
+        s.schemas.insert(
+            "x:Account".into(),
+            ObjectSchema::Single {
+                schema_name: "x:Account".into(),
+            },
+        );
+        let props: HashMap<String, Field> = HashMap::from([
+            ("name".to_owned(), string_field()),
+            ("domainId".to_owned(), domain_field()),
+        ]);
+        s.fields.insert(
+            "x:Account".into(),
+            Fields {
+                properties: props,
+                defaults: HashMap::new(),
+            },
+        );
+        s
+    }
+
+    #[test]
+    fn find_match_resolves_matched_id_in_object_id_prop() {
+        let s = account_schema();
+        let m = matcher_with(
+            "x:Account",
+            vec![
+                json!({ "id": "srv1", "name": "alice", "domainId": "D1" }),
+                json!({ "id": "srv2", "name": "alice", "domainId": "D2" }),
+            ],
+        );
+        let ids: HashMap<String, String> = [("dom1".to_string(), "D1".to_string())].into();
+        let body = json!({ "name": "alice", "domainId": "#dom1" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let key = MatchKey::Props(vec!["name".into(), "domainId".into()]);
+        let got = find_match(&m, &s, "x:Account", &body, &key, &ids).unwrap();
+        assert_eq!(got.as_deref(), Some("srv1"));
+    }
+
+    #[test]
+    fn find_match_unresolved_id_is_error() {
+        let s = account_schema();
+        let m = matcher_with(
+            "x:Account",
+            vec![json!({ "id": "srv1", "name": "alice", "domainId": "D1" })],
+        );
+        let body = json!({ "name": "alice", "domainId": "#dom1" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let key = MatchKey::Props(vec!["name".into(), "domainId".into()]);
+        let err = find_match(&m, &s, "x:Account", &body, &key, &HashMap::new()).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("references unresolved id `#dom1`"), "{msg}");
+    }
+
+    #[test]
+    fn find_match_hash_literal_in_text_prop_is_not_a_ref() {
+        let s = account_schema();
+        let m = matcher_with(
+            "x:Account",
+            vec![json!({ "id": "srv1", "name": "#notaref", "domainId": "D3" })],
+        );
+        let body = json!({ "name": "#notaref" }).as_object().unwrap().clone();
+        let key = MatchKey::Props(vec!["name".into()]);
+        let got = find_match(&m, &s, "x:Account", &body, &key, &HashMap::new()).unwrap();
+        assert_eq!(got.as_deref(), Some("srv1"));
     }
 }
